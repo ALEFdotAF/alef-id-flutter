@@ -1,0 +1,22 @@
+{
+  "applinks": {
+    "apps": [],
+    "details": [
+      {
+        "appIDs": [
+          "TEAMID.com.example.app"
+        ],
+        "components": [
+          {
+            "/": "/oauth/callback",
+            "comment": "ALEF ID authorization callback"
+          },
+          {
+            "/": "/logout/callback",
+            "comment": "ALEF ID post-logout callback"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+name: alef_id
+description: Official ALEF ID mobile SDK for Flutter using AppAuth, Authorization Code with S256 PKCE, and secure token storage.
+version: 0.1.0
+
+environment:
+  sdk: ">=3.12.0 <4.0.0"
+  flutter: ">=3.44.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_appauth: ^13.1.0
+  flutter_secure_storage: ^11.2.0
+  http: ^1.6.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0

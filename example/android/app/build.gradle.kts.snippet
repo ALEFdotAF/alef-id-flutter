@@ -1,0 +1,7 @@
+android {
+    defaultConfig {
+        // Alternative to the custom-scheme intent filter in AndroidManifest.xml.
+        // Use only the scheme, not the complete redirect URI.
+        manifestPlaceholders["appAuthRedirectScheme"] = "com.example.app"
+    }
+}
