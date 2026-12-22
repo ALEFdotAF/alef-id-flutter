@@ -9,45 +9,91 @@ import 'test_doubles.dart';
 
 void main() {
   group('refresh', () {
-    test('uses AppAuth and preserves unrotated credentials', () async {
-      final appAuth = FakeAppAuthGateway();
-      final store = FakeSessionStore(storedSession());
-      final client = AlefIdClient.testing(
-        config: testConfig(),
-        appAuth: appAuth,
-        store: store,
-        httpClient: discoveryClient(),
-      );
-
-      final session = await client.refresh();
-      expect(appAuth.tokenRequest?.refreshToken, 'refresh-one');
-      expect(appAuth.tokenRequest?.clientSecret, isNull);
-      expect(appAuth.tokenRequest?.scopes, isNull);
-      expect(session.tokens.accessToken, 'access-two');
-      expect(session.tokens.refreshToken, 'refresh-one');
-      expect(session.tokens.idToken, 'id-one');
-      expect(store.value?.session.tokens.accessToken, 'access-two');
-      client.dispose();
-    });
-
-    test('stores a rotated refresh token', () async {
-      final appAuth = FakeAppAuthGateway()
-        ..tokenResult = refreshResponse(
-          refreshToken: 'refresh-two',
-          idToken: 'id-two',
+    test(
+      'posts through the Dart HTTP client and preserves unrotated credentials',
+      () async {
+        http.Request? tokenRequest;
+        final store = FakeSessionStore(storedSession());
+        final client = AlefIdClient.testing(
+          config: testConfig(),
+          appAuth: FakeAppAuthGateway(),
+          store: store,
+          httpClient: discoveryClient(
+            handler: (request) async {
+              tokenRequest = request;
+              expect(request.followRedirects, isFalse);
+              expect(request.method, 'POST');
+              expect(request.url.path, '/token');
+              expect(request.bodyFields['grant_type'], 'refresh_token');
+              expect(request.bodyFields['refresh_token'], 'refresh-one');
+              expect(request.bodyFields['client_id'], 'native-client');
+              expect(request.bodyFields, isNot(contains('client_secret')));
+              return jsonResponse(<String, Object?>{
+                'access_token': 'access-two',
+                'token_type': 'Bearer',
+                'expires_in': 3600,
+              });
+            },
+          ),
         );
+
+        final session = await client.refresh();
+        expect(tokenRequest, isNotNull);
+        expect(session.tokens.accessToken, 'access-two');
+        expect(session.tokens.refreshToken, 'refresh-one');
+        expect(session.tokens.idToken, store.value?.session.tokens.idToken);
+        expect(store.value?.validatedSubject, 'user-123');
+        expect(store.value?.session.tokens.accessToken, 'access-two');
+        client.dispose();
+      },
+    );
+
+    test(
+      'stores a rotated refresh token and validates a new ID token',
+      () async {
+        final store = FakeSessionStore(storedSession());
+        final client = AlefIdClient.testing(
+          config: testConfig(),
+          appAuth: FakeAppAuthGateway(),
+          store: store,
+          httpClient: discoveryClient(
+            handler: (request) async => jsonResponse(<String, Object?>{
+              'access_token': 'access-two',
+              'token_type': 'Bearer',
+              'expires_in': 3600,
+              'refresh_token': 'refresh-two',
+              'id_token': idToken('user-123'),
+            }),
+          ),
+        );
+
+        final session = await client.refresh();
+        expect(session.tokens.refreshToken, 'refresh-two');
+        expect(store.value?.session.tokens.refreshToken, 'refresh-two');
+        expect(store.value?.validatedSubject, 'user-123');
+        client.dispose();
+      },
+    );
+
+    test('rejects a refreshed ID token with a different subject', () async {
       final store = FakeSessionStore(storedSession());
       final client = AlefIdClient.testing(
         config: testConfig(),
-        appAuth: appAuth,
+        appAuth: FakeAppAuthGateway(),
         store: store,
-        httpClient: discoveryClient(),
+        httpClient: discoveryClient(
+          handler: (request) async => jsonResponse(<String, Object?>{
+            'access_token': 'access-two',
+            'token_type': 'Bearer',
+            'refresh_token': 'refresh-two',
+            'id_token': idToken('other-user'),
+          }),
+        ),
       );
 
-      final session = await client.refresh();
-      expect(session.tokens.refreshToken, 'refresh-two');
-      expect(session.tokens.idToken, 'id-two');
-      expect(store.value?.session.tokens.refreshToken, 'refresh-two');
+      await expectLater(client.refresh(), throwsA(isA<AlefIdException>()));
+      expect(store.value?.session.tokens.accessToken, 'access-one');
+      expect(store.value?.validatedSubject, 'user-123');
       client.dispose();
     });
 
@@ -73,20 +119,16 @@ void main() {
       client.dispose();
     });
 
-    test('maps native invalid_grant without persisting replacement tokens', () async {
-      final appAuth = FakeAppAuthGateway()
-        ..tokenError = FlutterAppAuthPlatformException(
-          code: 'token_failed',
-          platformErrorDetails: FlutterAppAuthPlatformErrorDetails(
-            error: 'invalid_grant',
-          ),
-        );
+    test('maps invalid_grant without persisting replacement tokens', () async {
       final store = FakeSessionStore(storedSession());
       final client = AlefIdClient.testing(
         config: testConfig(),
-        appAuth: appAuth,
+        appAuth: FakeAppAuthGateway(),
         store: store,
-        httpClient: discoveryClient(),
+        httpClient: discoveryClient(
+          handler: (request) async =>
+              jsonResponse(<String, String>{'error': 'invalid_grant'}, 400),
+        ),
       );
 
       await expectLater(
@@ -99,6 +141,25 @@ void main() {
           ),
         ),
       );
+      expect(store.value?.session.tokens.accessToken, 'access-one');
+      client.dispose();
+    });
+
+    test('a 3xx refresh response fails without persisting', () async {
+      final store = FakeSessionStore(storedSession());
+      final client = AlefIdClient.testing(
+        config: testConfig(),
+        appAuth: FakeAppAuthGateway(),
+        store: store,
+        httpClient: discoveryClient(
+          handler: (request) async {
+            expect(request.followRedirects, isFalse);
+            return http.Response('', 307);
+          },
+        ),
+      );
+
+      await expectLater(client.refresh(), throwsA(isA<AlefIdException>()));
       expect(store.value?.session.tokens.accessToken, 'access-one');
       client.dispose();
     });
@@ -133,106 +194,124 @@ void main() {
       client.dispose();
     });
 
-    test('logout revokes both credentials, ends browser session, and clears', () async {
-      final revocations = <http.Request>[];
-      final appAuth = FakeAppAuthGateway();
-      final store = FakeSessionStore(storedSession());
-      final client = AlefIdClient.testing(
-        config: testConfig(),
-        appAuth: appAuth,
-        store: store,
-        httpClient: discoveryClient(
-          handler: (request) async {
-            revocations.add(request);
-            return http.Response('', 200);
-          },
-        ),
-      );
-      await client.restore();
-
-      await client.logout();
-      expect(
-        revocations.map((request) => request.bodyFields['token_type_hint']),
-        <String>['refresh_token', 'access_token'],
-      );
-      expect(appAuth.endSessionRequest?.idTokenHint, 'id-one');
-      expect(
-        appAuth.endSessionRequest?.postLogoutRedirectUrl,
-        'https://login.example.com/logout/callback',
-      );
-      expect(store.value, isNull);
-      expect(client.currentSession, isNull);
-      expect(client.state, isA<AlefUnauthenticated>());
-      client.dispose();
-    });
-
-    test('logout clears locally even when revocation and end-session fail', () async {
-      final appAuth = FakeAppAuthGateway()
-        ..endSessionError = FlutterAppAuthUserCancelledException(
-          code: 'user_cancelled',
-          platformErrorDetails: FlutterAppAuthPlatformErrorDetails(),
+    test(
+      'logout revokes both credentials, ends browser session, and clears',
+      () async {
+        final revocations = <http.Request>[];
+        final appAuth = FakeAppAuthGateway();
+        final store = FakeSessionStore(storedSession());
+        final client = AlefIdClient.testing(
+          config: testConfig(),
+          appAuth: appAuth,
+          store: store,
+          httpClient: discoveryClient(
+            handler: (request) async {
+              revocations.add(request);
+              return http.Response('', 200);
+            },
+          ),
         );
-      final store = FakeSessionStore(storedSession());
-      final client = AlefIdClient.testing(
-        config: testConfig(),
-        appAuth: appAuth,
-        store: store,
-        httpClient: discoveryClient(
-          handler: (request) async => http.Response(
-            jsonEncode(<String, String>{
-              'error': 'server_error',
-              'error_description': 'secret database details',
-            }),
-            500,
+        await client.restore();
+        final idTokenHint = client.currentSession?.tokens.idToken;
+
+        await client.logout();
+        expect(
+          revocations.map((request) => request.bodyFields['token_type_hint']),
+          <String>['refresh_token', 'access_token'],
+        );
+        expect(appAuth.endSessionRequest?.idTokenHint, idTokenHint);
+        expect(
+          appAuth.endSessionRequest?.postLogoutRedirectUrl,
+          'https://login.example.com/logout/callback',
+        );
+        expect(store.value, isNull);
+        expect(client.currentSession, isNull);
+        expect(client.state, isA<AlefUnauthenticated>());
+        client.dispose();
+      },
+    );
+
+    test(
+      'logout clears locally even when revocation and end-session fail',
+      () async {
+        final appAuth = FakeAppAuthGateway()
+          ..endSessionError = FlutterAppAuthUserCancelledException(
+            code: 'user_cancelled',
+            platformErrorDetails: FlutterAppAuthPlatformErrorDetails(),
+          );
+        final store = FakeSessionStore(storedSession());
+        final client = AlefIdClient.testing(
+          config: testConfig(),
+          appAuth: appAuth,
+          store: store,
+          httpClient: discoveryClient(
+            handler: (request) async => http.Response(
+              jsonEncode(<String, String>{
+                'error': 'server_error',
+                'error_description': 'secret database details',
+              }),
+              500,
+            ),
           ),
-        ),
-      );
-      await client.restore();
+        );
+        await client.restore();
 
-      await expectLater(
-        client.logout(),
-        throwsA(
-          isA<AlefIdLogoutException>()
-              .having((error) => error.revocationError, 'revocation', isNotNull)
-              .having((error) => error.endSessionError, 'endSession', isNotNull)
-              .having(
-                (error) => error.toString(),
-                'redacted message',
-                isNot(contains('secret database details')),
-              ),
-        ),
-      );
-      expect(store.value, isNull);
-      expect(client.currentSession, isNull);
-      expect(client.state, isA<AlefUnauthenticated>());
-      client.dispose();
-    });
-
-    test('logout reports secure deletion failure and still clears memory', () async {
-      final store = FakeSessionStore(storedSession())
-        ..deleteError = StateError('keychain unavailable');
-      final client = AlefIdClient.testing(
-        config: testConfig(),
-        appAuth: FakeAppAuthGateway(),
-        store: store,
-        httpClient: discoveryClient(),
-      );
-      await client.restore();
-      store.deleteError = StateError('keychain unavailable');
-
-      await expectLater(
-        client.logout(),
-        throwsA(
-          isA<AlefIdLogoutException>().having(
-            (error) => error.storageError?.code,
-            'storage',
-            AlefIdErrorCode.storageFailed,
+        await expectLater(
+          client.logout(),
+          throwsA(
+            isA<AlefIdLogoutException>()
+                .having(
+                  (error) => error.revocationError,
+                  'revocation',
+                  isNotNull,
+                )
+                .having(
+                  (error) => error.endSessionError,
+                  'endSession',
+                  isNotNull,
+                )
+                .having(
+                  (error) => error.toString(),
+                  'redacted message',
+                  isNot(contains('secret database details')),
+                ),
           ),
-        ),
-      );
-      expect(client.currentSession, isNull);
-      expect(client.state, isA<AlefUnauthenticated>());
-      client.dispose();
-    });
+        );
+        expect(store.value, isNull);
+        expect(client.currentSession, isNull);
+        expect(client.state, isA<AlefUnauthenticated>());
+        client.dispose();
+      },
+    );
+
+    test(
+      'logout reports secure deletion failure and still clears memory',
+      () async {
+        final store = FakeSessionStore(storedSession())
+          ..deleteError = StateError('keychain unavailable');
+        final client = AlefIdClient.testing(
+          config: testConfig(),
+          appAuth: FakeAppAuthGateway(),
+          store: store,
+          httpClient: discoveryClient(),
+        );
+        await client.restore();
+        store.deleteError = StateError('keychain unavailable');
+
+        await expectLater(
+          client.logout(),
+          throwsA(
+            isA<AlefIdLogoutException>().having(
+              (error) => error.storageError?.code,
+              'storage',
+              AlefIdErrorCode.storageFailed,
+            ),
+          ),
+        );
+        expect(client.currentSession, isNull);
+        expect(client.state, isA<AlefUnauthenticated>());
+        client.dispose();
+      },
+    );
   });
 }

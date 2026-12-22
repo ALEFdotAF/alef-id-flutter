@@ -1,6 +1,10 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
 import 'alef_id_client.dart';
+import 'locale.dart';
+import 'messages.dart';
 import 'models.dart';
 
 const Color _brandGreen = Color(0xFF4CA36C);
@@ -57,24 +61,20 @@ class AlefMarkPainter extends CustomPainter {
 }
 
 final class AlefIdBuilder extends StatelessWidget {
-  const AlefIdBuilder({
-    required this.client,
-    required this.builder,
-    super.key,
-  });
+  const AlefIdBuilder({required this.client, required this.builder, super.key});
 
   final AlefIdClient client;
   final Widget Function(BuildContext context, AlefAuthState state) builder;
 
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
-        animation: client,
-        builder: (context, _) => builder(context, client.state),
-      );
+    animation: client,
+    builder: (context, _) => builder(context, client.state),
+  );
 }
 
-String _displayName(AlefProfile? profile) {
-  if (profile == null) return 'ALEF ID user';
+String _displayName(AlefProfile? profile, AlefMessages messages) {
+  if (profile == null) return messages.fallbackUser;
   final name = profile.name?.trim();
   if (name != null && name.isNotEmpty) return name;
   final email = profile.email?.trim();
@@ -90,27 +90,43 @@ String? _secondaryName(AlefProfile? profile, String name) {
 }
 
 String _initials(String name) {
-  final parts = name.trim().split(RegExp(r'\s+')).where((part) => part.isNotEmpty).toList();
+  final parts = name
+      .trim()
+      .split(RegExp(r'\s+'))
+      .where((part) => part.isNotEmpty)
+      .toList();
   if (parts.isEmpty) return 'A';
   if (parts.length == 1) {
-    return parts.first.substring(0, parts.first.length >= 2 ? 2 : 1).toUpperCase();
+    return parts.first
+        .substring(0, parts.first.length >= 2 ? 2 : 1)
+        .toUpperCase();
   }
   return '${parts.first[0]}${parts.last[0]}'.toUpperCase();
 }
 
+bool isSafeProfilePictureUrl(String? picture) {
+  if (picture == null || picture.isEmpty) {
+    return false;
+  }
+  final uri = Uri.tryParse(picture);
+  return uri != null &&
+      uri.scheme.toLowerCase() == 'https' &&
+      uri.host.isNotEmpty;
+}
+
 /// Branded ALEF ID login element.
 ///
-/// Renders "Continue with ALEF" when signed out, a busy state while restoring
-/// the session, and the ALEF ID profile (avatar/initials, name and a
-/// "Continue as {name}" action) when signed in.
+/// Renders the localized continue label when signed out, a busy state while
+/// restoring the session, and the ALEF ID profile when signed in.
 class AlefLoginButton extends StatelessWidget {
   const AlefLoginButton({
     required this.client,
     this.onContinue,
     this.onError,
     this.theme = AlefLoginTheme.light,
-    this.label = 'Continue with ALEF',
-    this.checkingLabel = 'Checking ALEF ID…',
+    this.label,
+    this.checkingLabel,
+    this.locale,
     this.showLogout = false,
     super.key,
   });
@@ -119,8 +135,14 @@ class AlefLoginButton extends StatelessWidget {
   final void Function(AlefProfile? profile)? onContinue;
   final void Function(Object error)? onError;
   final AlefLoginTheme theme;
-  final String label;
-  final String checkingLabel;
+  final String? label;
+  final String? checkingLabel;
+
+  /// Explicit [AlefLocale] or language tag. `'da'` is Dari.
+  ///
+  /// When omitted, the widget uses `Localizations.maybeLocaleOf(context)` or
+  /// the platform locale and applies the device-locale rules.
+  final Object? locale;
   final bool showLogout;
 
   bool get _dark => theme == AlefLoginTheme.dark;
@@ -141,19 +163,37 @@ class AlefLoginButton extends StatelessWidget {
     }
   }
 
+  AlefLocale _resolveLocale(BuildContext context) {
+    final explicit = locale;
+    if (explicit != null) {
+      return resolveExplicitAlefLocale(explicit);
+    }
+    final device =
+        Localizations.maybeLocaleOf(context) ??
+        PlatformDispatcher.instance.locale;
+    return resolveDeviceAlefLocale(device);
+  }
+
   @override
-  Widget build(BuildContext context) => AlefIdBuilder(
+  Widget build(BuildContext context) {
+    final resolved = _resolveLocale(context);
+    final messages = AlefMessages.of(resolved);
+    return Directionality(
+      textDirection: resolved.textDirection,
+      child: AlefIdBuilder(
         client: client,
         builder: (context, state) {
           if (state is AlefAuthenticated) {
-            return _profileCard(state.session.profile);
+            return _profileCard(state.session.profile, messages);
           }
           final busy = state is AlefAuthInitial || state is AlefAuthLoading;
-          return _button(busy: busy);
+          return _button(busy: busy, messages: messages);
         },
-      );
+      ),
+    );
+  }
 
-  Widget _button({required bool busy}) {
+  Widget _button({required bool busy, required AlefMessages messages}) {
     final foreground = _dark ? Colors.white : _ink;
     return FilledButton(
       key: const Key('alef-login-button'),
@@ -177,13 +217,18 @@ class AlefLoginButton extends StatelessWidget {
             SizedBox(
               width: 20,
               height: 20,
-              child: CircularProgressIndicator(strokeWidth: 2, color: foreground),
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: foreground,
+              ),
             )
           else
             const CustomPaint(size: Size(24, 24), painter: AlefMarkPainter()),
           const SizedBox(width: 10),
           Text(
-            busy ? checkingLabel : label,
+            busy
+                ? (checkingLabel ?? messages.checkingAlefId)
+                : (label ?? messages.continueWithAlef),
             style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
           ),
         ],
@@ -191,15 +236,17 @@ class AlefLoginButton extends StatelessWidget {
     );
   }
 
-  Widget _profileCard(AlefProfile? profile) {
-    final name = _displayName(profile);
+  Widget _profileCard(AlefProfile? profile, AlefMessages messages) {
+    final name = _displayName(profile, messages);
     final secondary = _secondaryName(profile, name);
     final picture = profile?.picture;
     final textColor = _dark ? Colors.white : _ink;
     final muted = _dark ? const Color(0xFFC9C4DD) : const Color(0xFF5B5670);
-    final avatarColor = _dark ? const Color(0xFF244437) : const Color(0xFFEAF5EF);
+    final avatarColor = _dark
+        ? const Color(0xFF244437)
+        : const Color(0xFFEAF5EF);
     final avatarText = _dark ? Colors.white : _brandGreenDark;
-    final hasPicture = picture != null && picture.isNotEmpty;
+    final hasPicture = isSafeProfilePictureUrl(picture);
 
     return Container(
       key: const Key('alef-profile-card'),
@@ -220,12 +267,16 @@ class AlefLoginButton extends StatelessWidget {
               CircleAvatar(
                 radius: 20,
                 backgroundColor: avatarColor,
-                backgroundImage: hasPicture ? NetworkImage(picture) : null,
+                backgroundImage: hasPicture ? NetworkImage(picture!) : null,
                 child: hasPicture
                     ? null
                     : Text(
                         _initials(name),
-                        style: TextStyle(color: avatarText, fontSize: 14, fontWeight: FontWeight.w700),
+                        style: TextStyle(
+                          color: avatarText,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
               ),
               const SizedBox(width: 10),
@@ -239,19 +290,33 @@ class AlefLoginButton extends StatelessWidget {
                       Text(
                         name,
                         key: const Key('alef-profile-name'),
-                        style: TextStyle(color: textColor, fontSize: 15, fontWeight: FontWeight.w700),
+                        style: TextStyle(
+                          color: textColor,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                       const SizedBox(width: 6),
-                      const CustomPaint(size: Size(14, 14), painter: AlefMarkPainter()),
+                      const CustomPaint(
+                        size: Size(14, 14),
+                        painter: AlefMarkPainter(),
+                      ),
                       const SizedBox(width: 3),
                       const Text(
                         'ALEF ID',
-                        style: TextStyle(color: _brandGreen, fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 0.4),
+                        style: TextStyle(
+                          color: _brandGreen,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.4,
+                        ),
                       ),
                     ],
                   ),
                   Text(
-                    secondary == null ? 'Signed in with ALEF ID' : '$secondary · Signed in with ALEF ID',
+                    secondary == null
+                        ? messages.signedInWithAlef
+                        : '$secondary · ${messages.signedInWithAlef}',
                     style: TextStyle(color: muted, fontSize: 12),
                   ),
                 ],
@@ -271,10 +336,21 @@ class AlefLoginButton extends StatelessWidget {
                       backgroundColor: _brandGreen,
                       foregroundColor: Colors.white,
                       minimumSize: const Size(36, 36),
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
                     ),
-                    child: Text('Continue as $name', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                    child: Text(
+                      messages.continueAs(name),
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
                 if (showLogout)
                   OutlinedButton(
@@ -282,12 +358,25 @@ class AlefLoginButton extends StatelessWidget {
                     onPressed: _logout,
                     style: OutlinedButton.styleFrom(
                       foregroundColor: muted,
-                      side: BorderSide(color: _dark ? const Color(0xFF3A355C) : _border),
+                      side: BorderSide(
+                        color: _dark ? const Color(0xFF3A355C) : _border,
+                      ),
                       minimumSize: const Size(36, 36),
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
                     ),
-                    child: const Text('Sign out', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                    child: Text(
+                      messages.signOut,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
               ],
             ),

@@ -7,6 +7,24 @@ All notable changes to `alef_id` are documented here. The format follows Keep a 
 ### Added
 
 - `AlefLoginButton` widget with the ALEF logo mark (`AlefMarkPainter`), busy/signed-out/signed-in states, profile card, **Continue as {name}** callback and optional sign-out.
+- Dart RS256 ID-token validation against the discovered `jwks_uri`, including issuer, audience, `azp`, expiry, `iat`, subject, and login/resume nonce checks.
+- Five-language `AlefLoginButton` strings and `AlefLocale` (`en`, `ps`, `da`, `ru`, `zhCN`). Explicit `'da'` is Dari. Pashto and Dari use RTL layout.
+
+### Changed
+
+- Authorization-code exchange and refresh now run in Dart through `AlefIdHttpClient` with redirects disabled. AppAuth is used for the system-browser authorization request, pending callback recovery, and end-session.
+- `resumePendingAuthorization()` completes an authorization-only AppAuth callback using the pending nonce and client binding stored before launch.
+- Discovery requires `jwks_uri` and pins provider endpoints to the issuer scheme and host. Live ALEF ID metadata currently serves every endpoint from `https://id.api.alef.af`.
+- UserInfo `sub` is always compared with the stored validated subject. A profile is rejected when no validated subject is known.
+- Stored sessions persist the validated issuer and subject. Version 1 records remain readable.
+- Login or resume with `offline_access` fails when the token response has no refresh token, and the previous stored session is kept.
+- `fetchProfile()` drops a stale result if logout or a new sign-in changes the session while the request is in flight.
+- Profile pictures are shown only for `https` URLs with a host.
+
+### Fixed
+
+- ID tokens are no longer accepted from an unverified claims payload.
+- The package test suite compiles and the login-button widget tests wait for asynchronous restore and logout.
 
 ## 0.1.0 - 2026-11-29
 

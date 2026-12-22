@@ -100,7 +100,7 @@ try {
 }
 ```
 
-Do **not** build a callback URI from route parameters and do not exchange a code from a deep-link listener yourself. AppAuth receives the native callback, checks the exact registered redirect and state, performs the S256 PKCE code exchange, and validates the ID token and nonce. This package deliberately exposes no `handleCallback(Uri)` token-exchange shortcut. `resumePendingAuthorization()` completes only a callback retained by AppAuth after Android activity recreation; it returns `null` when none exists.
+Do **not** build a callback URI from route parameters and do not exchange a code from a deep-link listener yourself. AppAuth receives the native callback and checks the exact registered redirect and state. The SDK then exchanges the authorization code in Dart with `AlefIdHttpClient` (`followRedirects = false`) and validates the RS256 ID token against the issuer JWKS, including nonce, issuer, audience, `azp`, expiry, and subject. This package deliberately exposes no `handleCallback(Uri)` token-exchange shortcut. `resumePendingAuthorization()` completes an authorization callback retained by AppAuth after Android activity recreation by using the pending nonce and client binding stored before launch; it returns `null` when none exists.
 
 ### Profile, refresh, and revocation
 
@@ -112,9 +112,9 @@ final rotated = await alefId.refresh();
 await alefId.revoke(tokenType: AlefTokenType.accessToken);
 ```
 
-`fetchProfile()` refreshes an expired access token when a refresh token is available and binds UserInfo `sub` to the AppAuth-validated ID-token subject. The SDK only decodes the claims payload after native validation; it never performs homemade JWT signature validation.
+`fetchProfile()` refreshes an expired access token when a refresh token is available and binds UserInfo `sub` to the stored validated subject. The SDK verifies RS256 ID-token signatures with the issuer JWKS; it does not trust an unsigned claims payload.
 
-`refresh()` uses AppAuth, preserves an unrotated refresh token, and securely stores the rotated session. `revoke()` revokes a credential from the current secure session and does not clear local state.
+`refresh()` posts to the discovered token endpoint from Dart, preserves an unrotated refresh token and ID token, validates a returned ID token against the previously signed-in issuer and subject, and securely stores the rotated session. `revoke()` revokes a credential from the current secure session and does not clear local state.
 
 ### Logout
 
@@ -168,13 +168,16 @@ Merge the `CFBundleURLTypes` entry from `example/ios/Runner/Info.plist` and use 
 
 `AlefLoginButton` is a Material 3 widget built on `AlefIdBuilder` and the client's `AlefAuthState`:
 
-- `AlefAuthInitial` / `AlefAuthLoading`: disabled busy button showing **Checking ALEF ID…**;
-- `AlefUnauthenticated`: branded **Continue with ALEF** button with the ALEF mark drawn by `AlefMarkPainter` (no asset or SVG dependency);
-- `AlefAuthenticated`: profile card with the ALEF mark and **ALEF ID** badge, avatar/initials, display name and email from `session.profile`, **Signed in with ALEF ID**, **Continue as {name}**, and an optional **Sign out**.
+- `AlefAuthInitial` / `AlefAuthLoading`: disabled busy button showing the localized checking label;
+- `AlefUnauthenticated`: branded continue button with the ALEF mark drawn by `AlefMarkPainter` (no asset or SVG dependency);
+- `AlefAuthenticated`: profile card with the ALEF mark and **ALEF ID** badge, avatar/initials, display name and email from `session.profile`, the localized signed-in line, continue action, and an optional sign-out action.
+
+The widget supports English, Pashto, Dari, Russian, and Simplified Chinese. Pass `locale` as an `AlefLocale` or language tag to force a language (`'da'` is Dari). When `locale` is omitted, the widget uses `Localizations.maybeLocaleOf(context)` or the platform locale: `ps*` is Pashto, `fa-AF` and `prs*` are Dari, device `da`/`da-*` is Danish and maps to English, `ru*` is Russian, `zh`/`zh-Hans*`/`zh-CN` is Simplified Chinese, and other tags including `zh-Hant`, `zh-TW`, `zh-HK`, and `zh-MO` map to English. Pashto and Dari wrap the widget in RTL `Directionality`. Profile pictures are rendered only for `https` URLs with a host.
 
 ```dart
 AlefLoginButton(
   client: client,
+  locale: AlefLocale.da,
   showLogout: true,
   onContinue: (profile) => Navigator.of(context).pushReplacementNamed('/home'),
   onError: (error) => debugPrint(error.toString()),
@@ -184,12 +187,13 @@ AlefLoginButton(
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `client` | `AlefIdClient` | required | Client whose state drives the widget. |
-| `onContinue` | `void Function(AlefProfile?)?` | none | Adds the **Continue as {name}** action. |
+| `onContinue` | `void Function(AlefProfile?)?` | none | Adds the localized continue action. |
 | `onError` | `void Function(Object)?` | none | Receives login/logout errors. |
 | `theme` | `AlefLoginTheme` | `light` | `light` or `dark` palette. |
-| `label` | `String` | `Continue with ALEF` | Signed-out button label. |
-| `checkingLabel` | `String` | `Checking ALEF ID…` | Busy-state label. |
-| `showLogout` | `bool` | `false` | Shows **Sign out** and calls `client.logout()`. |
+| `locale` | `AlefLocale` or `String` | device locale | Explicit language. `'da'` is Dari. |
+| `label` | `String?` | localized continue label | Optional signed-out button label override. |
+| `checkingLabel` | `String?` | localized checking label | Optional busy-state label override. |
+| `showLogout` | `bool` | `false` | Shows the localized sign-out action and calls `client.logout()`. |
 
 ## Secure storage and UI state
 

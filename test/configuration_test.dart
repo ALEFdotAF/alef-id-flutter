@@ -103,9 +103,8 @@ void main() {
 
   test('login options reject prompt and protocol substitution', () {
     expect(
-      () => AlefLoginOptions(
-        promptValues: <String>['none', 'login'],
-      ).validate(),
+      () =>
+          AlefLoginOptions(promptValues: <String>['none', 'login']).validate(),
       throwsA(isA<AlefIdConfigurationException>()),
     );
     expect(

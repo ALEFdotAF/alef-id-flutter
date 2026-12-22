@@ -33,20 +33,25 @@ final class AlefTokens {
   final String? refreshToken;
   final String? idToken;
 
-  bool isExpired(DateTime now, {Duration clockSkew = const Duration(minutes: 1)}) {
+  bool isExpired(
+    DateTime now, {
+    Duration clockSkew = const Duration(minutes: 1),
+  }) {
     final expiry = accessTokenExpirationDateTime;
-    return expiry != null && !now.toUtc().add(clockSkew).isBefore(expiry.toUtc());
+    return expiry != null &&
+        !now.toUtc().add(clockSkew).isBefore(expiry.toUtc());
   }
 
   Map<String, Object?> toJson() => <String, Object?>{
-        'accessToken': accessToken,
-        'tokenType': tokenType,
-        'accessTokenExpirationDateTime':
-            accessTokenExpirationDateTime?.toUtc().toIso8601String(),
-        'scopes': scopes,
-        'refreshToken': refreshToken,
-        'idToken': idToken,
-      };
+    'accessToken': accessToken,
+    'tokenType': tokenType,
+    'accessTokenExpirationDateTime': accessTokenExpirationDateTime
+        ?.toUtc()
+        .toIso8601String(),
+    'scopes': scopes,
+    'refreshToken': refreshToken,
+    'idToken': idToken,
+  };
 
   factory AlefTokens.fromJson(Map<String, dynamic> json) {
     final expiry = json['accessTokenExpirationDateTime'];
@@ -63,25 +68,25 @@ final class AlefTokens {
     return AlefTokens(
       accessToken: json['accessToken'] as String? ?? '',
       tokenType: json['tokenType'] as String? ?? '',
-      accessTokenExpirationDateTime:
-          expiry is String ? DateTime.parse(expiry).toUtc() : null,
-      scopes: rawScopes
-          .map((scope) => scope as String)
-          .toList(growable: false),
+      accessTokenExpirationDateTime: expiry is String
+          ? DateTime.parse(expiry).toUtc()
+          : null,
+      scopes: rawScopes.map((scope) => scope as String).toList(growable: false),
       refreshToken: json['refreshToken'] as String?,
       idToken: json['idToken'] as String?,
     );
   }
 
   @override
-  String toString() => 'AlefTokens(accessToken: [REDACTED], '
+  String toString() =>
+      'AlefTokens(accessToken: [REDACTED], '
       'refreshToken: [REDACTED], idToken: [REDACTED], '
       'expiresAt: $accessTokenExpirationDateTime, scopes: $scopes)';
 }
 
 final class AlefProfile {
   AlefProfile._(Map<String, dynamic> claims)
-      : claims = UnmodifiableMapView<String, dynamic>(claims);
+    : claims = UnmodifiableMapView<String, dynamic>(claims);
 
   factory AlefProfile.fromJson(Map<String, dynamic> json) {
     final subject = json['sub'];
@@ -97,11 +102,13 @@ final class AlefProfile {
   final Map<String, dynamic> claims;
 
   String get subject => claims['sub'] as String;
-  String? get name => claims['name'] is String ? claims['name'] as String : null;
+  String? get name =>
+      claims['name'] is String ? claims['name'] as String : null;
   String? get email =>
       claims['email'] is String ? claims['email'] as String : null;
-  bool? get emailVerified =>
-      claims['email_verified'] is bool ? claims['email_verified'] as bool : null;
+  bool? get emailVerified => claims['email_verified'] is bool
+      ? claims['email_verified'] as bool
+      : null;
   String? get picture =>
       claims['picture'] is String ? claims['picture'] as String : null;
 

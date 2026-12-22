@@ -32,10 +32,15 @@ final class AlefIdConfig {
         const <String, String>{},
     this.allowInsecureConnections = false,
     this.requestTimeout = const Duration(seconds: 15),
-  })  : scopes = List<String>.unmodifiable(scopes),
-        additionalAuthorizationParameters =
-            Map<String, String>.unmodifiable(additionalAuthorizationParameters) {
-    _validateEndpoint(issuer, name: 'issuer', allowInsecure: allowInsecureConnections);
+  }) : scopes = List<String>.unmodifiable(scopes),
+       additionalAuthorizationParameters = Map<String, String>.unmodifiable(
+         additionalAuthorizationParameters,
+       ) {
+    _validateEndpoint(
+      issuer,
+      name: 'issuer',
+      allowInsecure: allowInsecureConnections,
+    );
     if (issuer.hasQuery || issuer.hasFragment) {
       throw const AlefIdConfigurationException(
         'The issuer must not contain a query or fragment.',
@@ -62,9 +67,7 @@ final class AlefIdConfig {
       );
     }
     if (scopes.isEmpty || !scopes.contains('openid')) {
-      throw const AlefIdConfigurationException(
-        'The openid scope is required.',
-      );
+      throw const AlefIdConfigurationException('The openid scope is required.');
     }
     if (scopes.any((scope) => scope.isEmpty || scope.trim() != scope) ||
         scopes.toSet().length != scopes.length) {
@@ -90,9 +93,9 @@ final class AlefIdConfig {
   final Duration requestTimeout;
 
   Uri get discoveryUri => Uri.parse(
-        '${issuer.toString().replaceFirst(RegExp(r'/$'), '')}'
-        '/.well-known/openid-configuration',
-      );
+    '${issuer.toString().replaceFirst(RegExp(r'/$'), '')}'
+    '/.well-known/openid-configuration',
+  );
 }
 
 final class AlefLoginOptions {
@@ -100,9 +103,10 @@ final class AlefLoginOptions {
     this.loginHint,
     List<String> promptValues = const <String>[],
     Map<String, String> additionalParameters = const <String, String>{},
-  })  : promptValues = List<String>.unmodifiable(promptValues),
-        additionalParameters =
-            Map<String, String>.unmodifiable(additionalParameters);
+  }) : promptValues = List<String>.unmodifiable(promptValues),
+       additionalParameters = Map<String, String>.unmodifiable(
+         additionalParameters,
+       );
 
   final String? loginHint;
   final List<String> promptValues;
@@ -169,9 +173,8 @@ void _validateEndpoint(
   if (scheme != 'https' && scheme != 'http') {
     throw AlefIdConfigurationException('$name must use HTTP or HTTPS.');
   }
-  final loopback = uri.host == 'localhost' ||
-      uri.host == '127.0.0.1' ||
-      uri.host == '::1';
+  final loopback =
+      uri.host == 'localhost' || uri.host == '127.0.0.1' || uri.host == '::1';
   if (scheme != 'https' && !(allowInsecure && loopback)) {
     throw AlefIdConfigurationException(
       '$name must use HTTPS; insecure HTTP is limited to explicit loopback development.',

@@ -9,6 +9,7 @@ final class AlefProviderMetadata {
     required this.tokenEndpoint,
     required this.userInfoEndpoint,
     required this.revocationEndpoint,
+    required this.jwksUri,
     this.endSessionEndpoint,
   });
 
@@ -17,6 +18,7 @@ final class AlefProviderMetadata {
   final Uri tokenEndpoint;
   final Uri userInfoEndpoint;
   final Uri revocationEndpoint;
+  final Uri jwksUri;
   final Uri? endSessionEndpoint;
 }
 
@@ -33,6 +35,13 @@ final class AlefIdDiscovery {
         _config.discoveryUri,
         headers: const <String, String>{'Accept': 'application/json'},
       );
+      if (response.statusCode >= 300 && response.statusCode < 400) {
+        throw AlefIdException(
+          AlefIdErrorCode.discoveryFailed,
+          'ALEF ID discovery returned an HTTP redirect.',
+          statusCode: response.statusCode,
+        );
+      }
       if (response.statusCode < 200 || response.statusCode >= 300) {
         _http.throwOAuthError(
           response,
@@ -66,6 +75,7 @@ final class AlefIdDiscovery {
     final tokenEndpoint = _endpoint(document, 'token_endpoint');
     final userInfoEndpoint = _endpoint(document, 'userinfo_endpoint');
     final revocationEndpoint = _endpoint(document, 'revocation_endpoint');
+    final jwksUri = _endpoint(document, 'jwks_uri');
     final endSessionValue = document['end_session_endpoint'];
     final endSessionEndpoint = endSessionValue == null
         ? null
@@ -73,10 +83,12 @@ final class AlefIdDiscovery {
 
     final responseTypes = _stringList(document['response_types_supported']);
     final grantTypes = _stringList(document['grant_types_supported']);
-    final challengeMethods =
-        _stringList(document['code_challenge_methods_supported']);
-    final signingAlgorithms =
-        _stringList(document['id_token_signing_alg_values_supported']);
+    final challengeMethods = _stringList(
+      document['code_challenge_methods_supported'],
+    );
+    final signingAlgorithms = _stringList(
+      document['id_token_signing_alg_values_supported'],
+    );
     if (!responseTypes.contains('code') ||
         !grantTypes.contains('authorization_code') ||
         !grantTypes.contains('refresh_token')) {
@@ -96,7 +108,10 @@ final class AlefIdDiscovery {
       );
     }
     _requirePublicClient(document, 'token_endpoint_auth_methods_supported');
-    _requirePublicClient(document, 'revocation_endpoint_auth_methods_supported');
+    _requirePublicClient(
+      document,
+      'revocation_endpoint_auth_methods_supported',
+    );
 
     return AlefProviderMetadata(
       issuer: _config.issuer,
@@ -104,6 +119,7 @@ final class AlefIdDiscovery {
       tokenEndpoint: tokenEndpoint,
       userInfoEndpoint: userInfoEndpoint,
       revocationEndpoint: revocationEndpoint,
+      jwksUri: jwksUri,
       endSessionEndpoint: endSessionEndpoint,
     );
   }
@@ -111,18 +127,34 @@ final class AlefIdDiscovery {
   Uri _endpoint(Map<String, dynamic> document, String name) {
     final value = document[name];
     if (value is! String) {
-      throw AlefIdConfigurationException('Discovery metadata $name is required.');
+      throw AlefIdConfigurationException(
+        'Discovery metadata $name is required.',
+      );
     }
     final uri = Uri.tryParse(value);
     if (uri == null) {
-      throw AlefIdConfigurationException('Discovery metadata $name is invalid.');
+      throw AlefIdConfigurationException(
+        'Discovery metadata $name is invalid.',
+      );
     }
     validateProviderEndpoint(
       uri,
       name: name,
       allowInsecure: _config.allowInsecureConnections,
     );
+    _requireIssuerOrigin(uri, name);
     return uri;
+  }
+
+  void _requireIssuerOrigin(Uri uri, String name) {
+    final issuer = _config.issuer;
+    if (uri.scheme.toLowerCase() != issuer.scheme.toLowerCase() ||
+        uri.host.toLowerCase() != issuer.host.toLowerCase() ||
+        uri.port != issuer.port) {
+      throw AlefIdConfigurationException(
+        'Discovery metadata $name must use the issuer scheme and host.',
+      );
+    }
   }
 
   List<String> _stringList(Object? value) {

@@ -39,12 +39,13 @@ class AlefIdException implements Exception {
 
 final class AlefIdConfigurationException extends AlefIdException {
   const AlefIdConfigurationException(String message, {Object? cause})
-      : super(AlefIdErrorCode.invalidConfiguration, message, cause: cause);
+    : super(AlefIdErrorCode.invalidConfiguration, message, cause: cause);
 }
 
 final class AlefIdCancelledException extends AlefIdException {
-  const AlefIdCancelledException([String message = 'The user cancelled sign-in.'])
-      : super(AlefIdErrorCode.cancelled, message);
+  const AlefIdCancelledException([
+    String message = 'The user cancelled sign-in.',
+  ]) : super(AlefIdErrorCode.cancelled, message);
 }
 
 final class AlefIdCallbackException extends AlefIdException {
@@ -61,9 +62,9 @@ final class AlefIdLogoutException extends AlefIdException {
     this.endSessionError,
     this.storageError,
   }) : super(
-          AlefIdErrorCode.logoutFailed,
-          'ALEF ID logout cleared its in-memory session, but one or more secure-storage or remote cleanup steps failed.',
-        );
+         AlefIdErrorCode.logoutFailed,
+         'ALEF ID logout cleared its in-memory session, but one or more secure-storage or remote cleanup steps failed.',
+       );
 
   final AlefIdException? revocationError;
   final AlefIdException? endSessionError;

@@ -72,25 +72,28 @@ void main() {
     client.dispose();
   });
 
-  test('stored session cannot be substituted across client configurations', () async {
-    final substituted = StoredAlefSession(
-      issuer: issuer.toString(),
-      clientId: 'another-client',
-      redirectUri: 'https://attacker.example.com/callback',
-      session: storedSession().session,
-    );
-    final store = FakeSessionStore(substituted);
-    final client = AlefIdClient.testing(
-      config: testConfig(),
-      appAuth: FakeAppAuthGateway(),
-      store: store,
-      httpClient: discoveryClient(),
-    );
+  test(
+    'stored session cannot be substituted across client configurations',
+    () async {
+      final substituted = StoredAlefSession(
+        issuer: issuer.toString(),
+        clientId: 'another-client',
+        redirectUri: 'https://attacker.example.com/callback',
+        session: storedSession().session,
+      );
+      final store = FakeSessionStore(substituted);
+      final client = AlefIdClient.testing(
+        config: testConfig(),
+        appAuth: FakeAppAuthGateway(),
+        store: store,
+        httpClient: discoveryClient(),
+      );
 
-    await expectLater(client.refresh(), throwsA(isA<AlefIdException>()));
-    expect(store.deletes, 1);
-    client.dispose();
-  });
+      await expectLater(client.refresh(), throwsA(isA<AlefIdException>()));
+      expect(store.deletes, 1);
+      client.dispose();
+    },
+  );
 
   test('persisted session rejects malformed token metadata', () {
     final json = storedSession().toJson();
@@ -110,8 +113,22 @@ void main() {
 
     expect(restored.session.tokens.refreshToken, 'refresh-one');
     expect(restored.issuer, issuer.toString());
+    expect(restored.validatedSubject, 'user-123');
     expect(stored.session.toString(), isNot(contains('refresh-one')));
     expect(stored.session.toString(), isNot(contains('access-one')));
-    expect(stored.session.toString(), isNot(contains('id-one')));
+    expect(
+      stored.session.toString(),
+      isNot(contains(stored.session.tokens.idToken)),
+    );
+  });
+
+  test('reads a version 1 session without validated identity fields', () {
+    final json = storedSession().toJson();
+    json['version'] = 1;
+    json.remove('validatedIssuer');
+    json.remove('validatedSubject');
+    final restored = StoredAlefSession.fromJson(json);
+    expect(restored.session.tokens.accessToken, 'access-one');
+    expect(restored.validatedSubject, isNull);
   });
 }
