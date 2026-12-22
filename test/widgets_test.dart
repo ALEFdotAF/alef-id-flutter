@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:alef_id/alef_id.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
@@ -6,11 +8,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'test_doubles.dart';
 
 void main() {
-  testWidgets('AlefIdBuilder renders restoration and authenticated state', (tester) async {
+  testWidgets('AlefIdBuilder renders restoration and authenticated state', (
+    tester,
+  ) async {
+    final store = FakeSessionStore(storedSession())
+      ..readGate = Completer<void>();
     final client = AlefIdClient.testing(
       config: testConfig(),
       appAuth: FakeAppAuthGateway(),
-      store: FakeSessionStore(storedSession()),
+      store: store,
       httpClient: discoveryClient(),
     );
     addTearDown(client.dispose);
@@ -23,22 +29,26 @@ void main() {
             AlefAuthInitial() => const Text('Initial'),
             AlefAuthLoading() => const Text('Loading'),
             AlefUnauthenticated() => const Text('Signed out'),
-            AlefAuthenticated(:final session) =>
-              Text('Signed in: ${session.tokens.tokenType}'),
+            AlefAuthenticated(:final session) => Text(
+              'Signed in: ${session.tokens.tokenType}',
+            ),
           },
         ),
       ),
     );
     expect(find.text('Initial'), findsOneWidget);
 
-    final restore = client.restore();
+    final restore = tester.runAsync(client.restore);
     await tester.pump();
     expect(find.text('Loading'), findsOneWidget);
+    store.readGate!.complete();
     await restore;
     await tester.pump();
     expect(find.text('Signed in: Bearer'), findsOneWidget);
 
-    await client.logout(endSession: false, revokeTokens: false);
+    await tester.runAsync(
+      () => client.logout(endSession: false, revokeTokens: false),
+    );
     await tester.pump();
     expect(find.text('Signed out'), findsOneWidget);
   });
@@ -51,7 +61,7 @@ void main() {
       httpClient: discoveryClient(),
     );
     addTearDown(client.dispose);
-    await client.restore();
+    await tester.runAsync(client.restore);
 
     await tester.pumpWidget(
       MaterialApp(
@@ -64,7 +74,9 @@ void main() {
     expect(find.text('AlefUnauthenticated'), findsOneWidget);
   });
 
-  testWidgets('AlefLoginButton shows the branded button when signed out', (tester) async {
+  testWidgets('AlefLoginButton shows the branded button when signed out', (
+    tester,
+  ) async {
     final client = AlefIdClient.testing(
       config: testConfig(),
       appAuth: FakeAppAuthGateway(),
@@ -72,16 +84,20 @@ void main() {
       httpClient: discoveryClient(),
     );
     addTearDown(client.dispose);
-    await client.restore();
+    await tester.runAsync(client.restore);
 
     await tester.pumpWidget(
-      MaterialApp(home: Scaffold(body: AlefLoginButton(client: client))),
+      MaterialApp(
+        home: Scaffold(body: AlefLoginButton(client: client)),
+      ),
     );
     expect(find.text('Continue with ALEF'), findsOneWidget);
     expect(find.byKey(const Key('alef-login-button')), findsOneWidget);
   });
 
-  testWidgets('AlefLoginButton shows the ALEF ID profile and continue action', (tester) async {
+  testWidgets('AlefLoginButton shows the ALEF ID profile and continue action', (
+    tester,
+  ) async {
     final profile = AlefProfile.fromJson(<String, dynamic>{
       'sub': 'user-123',
       'name': 'Alef User',
@@ -96,9 +112,10 @@ void main() {
       ),
     );
     addTearDown(client.dispose);
-    await client.restore();
+    await tester.runAsync(client.restore);
     AlefProfile? continued;
 
+    Object? logoutError;
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -106,6 +123,7 @@ void main() {
             client: client,
             showLogout: true,
             onContinue: (profile) => continued = profile,
+            onError: (error) => logoutError = error,
           ),
         ),
       ),
@@ -120,8 +138,84 @@ void main() {
     await tester.tap(find.text('Continue as Alef User'));
     expect(continued?.name, 'Alef User');
 
-    await tester.tap(find.text('Sign out'));
+    await tester.tap(find.byKey(const Key('alef-login-logout')));
+    await tester.pump();
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    });
     await tester.pumpAndSettle();
+    expect(logoutError, isNull, reason: '$logoutError');
     expect(find.text('Continue with ALEF'), findsOneWidget);
+  });
+
+  testWidgets(
+    'AlefLoginButton uses translated labels and RTL for Pashto and Dari',
+    (tester) async {
+      final client = AlefIdClient.testing(
+        config: testConfig(),
+        appAuth: FakeAppAuthGateway(),
+        store: FakeSessionStore(),
+        httpClient: discoveryClient(),
+      );
+      addTearDown(client.dispose);
+      await tester.runAsync(client.restore);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AlefLoginButton(client: client, locale: AlefLocale.ps),
+          ),
+        ),
+      );
+      expect(find.text('له ALEF سره دوام ورکړئ'), findsOneWidget);
+      expect(
+        tester
+            .widget<Directionality>(find.byType(Directionality).last)
+            .textDirection,
+        TextDirection.rtl,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AlefLoginButton(client: client, locale: 'da'),
+          ),
+        ),
+      );
+      expect(find.text('ادامه با ALEF'), findsOneWidget);
+      expect(
+        tester
+            .widget<Directionality>(find.byType(Directionality).last)
+            .textDirection,
+        TextDirection.rtl,
+      );
+    },
+  );
+
+  testWidgets('a non-https picture falls back to initials', (tester) async {
+    final profile = AlefProfile.fromJson(<String, dynamic>{
+      'sub': 'user-123',
+      'name': 'Alef User',
+      'picture': 'http://cdn.example.com/avatar.png',
+    });
+    final client = AlefIdClient.testing(
+      config: testConfig(),
+      appAuth: FakeAppAuthGateway(),
+      store: FakeSessionStore(storedSession(profile: profile)),
+      httpClient: discoveryClient(),
+    );
+    addTearDown(client.dispose);
+    await tester.runAsync(client.restore);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: AlefLoginButton(client: client)),
+      ),
+    );
+    await tester.pump();
+
+    final avatar = tester.widget<CircleAvatar>(find.byType(CircleAvatar));
+    expect(avatar.backgroundImage, isNull);
+    expect(find.text('AU'), findsOneWidget);
   });
 }

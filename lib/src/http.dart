@@ -29,16 +29,7 @@ final class AlefIdHttpClient {
         request.bodyFields = form;
       }
       final streamed = await _client.send(request).timeout(_timeout);
-      final bytes = <int>[];
-      await for (final chunk in streamed.stream.timeout(_timeout)) {
-        if (bytes.length + chunk.length > _maximumResponseBytes) {
-          throw const AlefIdException(
-            AlefIdErrorCode.invalidResponse,
-            'ALEF ID response exceeded the size limit.',
-          );
-        }
-        bytes.addAll(chunk);
-      }
+      final bytes = await _readBounded(streamed.stream).timeout(_timeout);
       return http.Response.bytes(
         bytes,
         streamed.statusCode,
@@ -63,6 +54,20 @@ final class AlefIdHttpClient {
         cause: error,
       );
     }
+  }
+
+  Future<List<int>> _readBounded(Stream<List<int>> stream) async {
+    final bytes = <int>[];
+    await for (final chunk in stream) {
+      if (bytes.length + chunk.length > _maximumResponseBytes) {
+        throw const AlefIdException(
+          AlefIdErrorCode.invalidResponse,
+          'ALEF ID response exceeded the size limit.',
+        );
+      }
+      bytes.addAll(chunk);
+    }
+    return bytes;
   }
 
   Map<String, dynamic> decodeJsonObject(http.Response response) {

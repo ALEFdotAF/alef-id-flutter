@@ -1,11 +1,7 @@
 import 'package:flutter_appauth/flutter_appauth.dart';
 
 abstract interface class AppAuthGateway {
-  Future<AuthorizationTokenResponse> authorizeAndExchangeCode(
-    AuthorizationTokenRequest request,
-  );
-
-  Future<TokenResponse> token(TokenRequest request);
+  Future<AuthorizationResponse> authorize(AuthorizationRequest request);
 
   Future<EndSessionResponse> endSession(EndSessionRequest request);
 
@@ -18,13 +14,8 @@ final class FlutterAppAuthGateway implements AppAuthGateway {
   final FlutterAppAuth _appAuth;
 
   @override
-  Future<AuthorizationTokenResponse> authorizeAndExchangeCode(
-    AuthorizationTokenRequest request,
-  ) =>
-      _appAuth.authorizeAndExchangeCode(request);
-
-  @override
-  Future<TokenResponse> token(TokenRequest request) => _appAuth.token(request);
+  Future<AuthorizationResponse> authorize(AuthorizationRequest request) =>
+      _appAuth.authorize(request);
 
   @override
   Future<EndSessionResponse> endSession(EndSessionRequest request) =>

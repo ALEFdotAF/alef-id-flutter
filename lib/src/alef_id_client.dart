@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter_appauth/flutter_appauth.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -10,7 +8,10 @@ import 'configuration.dart';
 import 'discovery.dart';
 import 'errors.dart';
 import 'http.dart';
+import 'id_token.dart';
+import 'jwks.dart';
 import 'models.dart';
+import 'pending_authorization.dart';
 import 'secure_session_store.dart';
 
 final class AlefIdClient extends ChangeNotifier {
@@ -18,16 +19,12 @@ final class AlefIdClient extends ChangeNotifier {
     AlefIdConfig config, {
     FlutterSecureStorage? secureStorage,
     http.Client? httpClient,
-  }) =>
-      AlefIdClient._(
-        config: config,
-        appAuth: const FlutterAppAuthGateway(FlutterAppAuth()),
-        store: SecureSessionStore(secureStorage),
-        http: AlefIdHttpClient(
-          httpClient ?? http.Client(),
-          config.requestTimeout,
-        ),
-      );
+  }) => AlefIdClient._(
+    config: config,
+    appAuth: const FlutterAppAuthGateway(FlutterAppAuth()),
+    store: SecureSessionStore(secureStorage),
+    http: AlefIdHttpClient(httpClient ?? http.Client(), config.requestTimeout),
+  );
 
   @visibleForTesting
   factory AlefIdClient.testing({
@@ -35,33 +32,44 @@ final class AlefIdClient extends ChangeNotifier {
     required AppAuthGateway appAuth,
     required SessionStore store,
     required http.Client httpClient,
-  }) =>
-      AlefIdClient._(
-        config: config,
-        appAuth: appAuth,
-        store: store,
-        http: AlefIdHttpClient(httpClient, config.requestTimeout),
-      );
+  }) => AlefIdClient._(
+    config: config,
+    appAuth: appAuth,
+    store: store,
+    http: AlefIdHttpClient(httpClient, config.requestTimeout),
+  );
 
   AlefIdClient._({
     required this.config,
     required AppAuthGateway appAuth,
     required SessionStore store,
     required AlefIdHttpClient http,
-  })  : _appAuth = appAuth,
-        _store = store,
-        _http = http;
+  }) : _appAuth = appAuth,
+       _store = store,
+       _http = http,
+       _jwks = AlefJwksClient(http) {
+    _idTokens = AlefIdTokenValidator(
+      jwks: _jwks,
+      issuer: config.issuer,
+      clientId: config.clientId,
+    );
+  }
 
   final AlefIdConfig config;
   final AppAuthGateway _appAuth;
   final SessionStore _store;
   final AlefIdHttpClient _http;
+  final AlefJwksClient _jwks;
+  late final AlefIdTokenValidator _idTokens;
 
   AlefAuthState _state = const AlefAuthInitial();
   AlefSession? _session;
+  String? _validatedIssuer;
+  String? _validatedSubject;
   AlefProviderMetadata? _metadata;
   bool _busy = false;
   bool _disposed = false;
+  int _sessionGeneration = 0;
 
   AlefAuthState get state => _state;
   AlefSession? get currentSession => _session;
@@ -72,7 +80,13 @@ final class AlefIdClient extends ChangeNotifier {
     try {
       final stored = await _store.read();
       _validateStoredSession(stored);
-      _session = stored?.session;
+      if (stored != null) {
+        await _adoptStoredIdentity(stored);
+      } else {
+        _session = null;
+        _validatedIssuer = null;
+        _validatedSubject = null;
+      }
       _setState(
         stored == null
             ? const AlefUnauthenticated()
@@ -80,8 +94,12 @@ final class AlefIdClient extends ChangeNotifier {
       );
       return stored?.session;
     } on Object catch (error) {
-      await _tryDeleteCorruptSession();
+      if (!_isTransientRestoreFailure(error)) {
+        await _tryDeleteCorruptSession();
+      }
       _session = null;
+      _validatedIssuer = null;
+      _validatedSubject = null;
       _setState(const AlefUnauthenticated());
       throw _mapError(
         error,
@@ -101,14 +119,23 @@ final class AlefIdClient extends ChangeNotifier {
     _setState(const AlefAuthLoading());
     try {
       final metadata = await _loadMetadata();
-      final request = AuthorizationTokenRequest(
+      final nonce = generateNonce();
+      await _store.writePending(
+        PendingAlefAuthorization(
+          nonce: nonce,
+          issuer: config.issuer.toString(),
+          clientId: config.clientId,
+          redirectUri: config.redirectUri.toString(),
+        ),
+      );
+      final request = AuthorizationRequest(
         config.clientId,
         config.redirectUri.toString(),
         serviceConfiguration: _serviceConfiguration(metadata),
         scopes: config.scopes,
         loginHint: resolvedOptions.loginHint,
         promptValues: resolvedOptions.promptValues,
-        nonce: generateNonce(),
+        nonce: nonce,
         additionalParameters: <String, String>{
           ...config.additionalAuthorizationParameters,
           ...resolvedOptions.additionalParameters,
@@ -116,11 +143,24 @@ final class AlefIdClient extends ChangeNotifier {
         allowInsecureConnections: config.allowInsecureConnections,
         externalUserAgent: ExternalUserAgent.asWebAuthenticationSession,
       );
-      final response = await _appAuth.authorizeAndExchangeCode(request);
-      final session = _sessionFromResponse(response, requireIdToken: true);
-      await _persist(session);
-      return session;
+      final response = await _appAuth.authorize(request);
+      final session = await _completeAuthorization(
+        metadata: metadata,
+        authorizationCode: response.authorizationCode,
+        codeVerifier: response.codeVerifier,
+        nonce: nonce,
+        responseNonce: response.nonce,
+      );
+      await _persist(
+        session.session,
+        issuer: session.issuer,
+        subject: session.subject,
+        bumpGeneration: true,
+      );
+      await _tryDeletePending();
+      return session.session;
     } on Object catch (error) {
+      await _tryDeletePending();
       _setState(
         previousState is AlefAuthenticated
             ? previousState
@@ -146,18 +186,38 @@ final class AlefIdClient extends ChangeNotifier {
         _setState(previousState);
         return null;
       }
-      if (resumed is! AuthorizationResumeResponseToken) {
+      if (resumed is! AuthorizationResumeResponseAuthorize) {
         throw const AlefIdCallbackException(
           AlefIdErrorCode.callbackMismatch,
-          'The pending AppAuth response does not belong to code-plus-exchange login.',
+          'The pending AppAuth response is not an authorization callback.',
         );
       }
-      final session = _sessionFromResponse(
-        resumed.response,
-        requireIdToken: true,
+      final pending = await _store.readPending();
+      if (pending == null ||
+          pending.issuer != config.issuer.toString() ||
+          pending.clientId != config.clientId ||
+          pending.redirectUri != config.redirectUri.toString()) {
+        throw const AlefIdCallbackException(
+          AlefIdErrorCode.callbackMismatch,
+          'The pending ALEF ID authorization is missing or bound to another client.',
+        );
+      }
+      final metadata = await _loadMetadata();
+      final session = await _completeAuthorization(
+        metadata: metadata,
+        authorizationCode: resumed.response.authorizationCode,
+        codeVerifier: resumed.response.codeVerifier,
+        nonce: pending.nonce,
+        responseNonce: resumed.response.nonce,
       );
-      await _persist(session);
-      return session;
+      await _persist(
+        session.session,
+        issuer: session.issuer,
+        subject: session.subject,
+        bumpGeneration: true,
+      );
+      await _tryDeletePending();
+      return session.session;
     } on Object catch (error) {
       _setState(
         previousState is AlefAuthenticated
@@ -176,6 +236,7 @@ final class AlefIdClient extends ChangeNotifier {
 
   Future<AlefSession> refresh() async {
     _beginOperation();
+    final generation = _sessionGeneration;
     try {
       final stored = await _readStoredSession();
       final refreshToken = stored.session.tokens.refreshToken;
@@ -186,20 +247,48 @@ final class AlefIdClient extends ChangeNotifier {
         );
       }
       final metadata = await _loadMetadata();
-      final response = await _appAuth.token(
-        TokenRequest(
-          config.clientId,
-          config.redirectUri.toString(),
-          serviceConfiguration: _serviceConfiguration(metadata),
-          refreshToken: refreshToken,
-          allowInsecureConnections: config.allowInsecureConnections,
+      final tokens = await _exchangeToken(
+        metadata.tokenEndpoint,
+        <String, String>{
+          'grant_type': 'refresh_token',
+          'refresh_token': refreshToken,
+          'client_id': config.clientId,
+        },
+        AlefIdErrorCode.refreshFailed,
+        'ALEF ID token refresh failed.',
+      );
+      final previous = stored.session.tokens;
+      final idToken = tokens.idToken ?? previous.idToken;
+      var issuer = stored.validatedIssuer ?? _validatedIssuer;
+      var subject = stored.validatedSubject ?? _validatedSubject;
+      if (tokens.idToken != null) {
+        final validated = await _idTokens.validate(
+          tokens.idToken!,
+          jwksUri: metadata.jwksUri,
+          expectedSubject: subject,
+          expectedIssuer: issuer ?? config.issuer.toString(),
+        );
+        issuer = validated.issuer;
+        subject = validated.subject;
+      }
+      final session = AlefSession(
+        profile: stored.session.profile,
+        tokens: AlefTokens(
+          accessToken: tokens.accessToken,
+          tokenType: tokens.tokenType,
+          accessTokenExpirationDateTime: tokens.accessTokenExpirationDateTime,
+          scopes: tokens.scopes ?? previous.scopes,
+          refreshToken: tokens.refreshToken ?? previous.refreshToken,
+          idToken: idToken,
         ),
       );
-      final session = _sessionFromResponse(
-        response,
-        previous: stored.session.tokens,
-      );
-      await _persist(session);
+      if (generation != _sessionGeneration) {
+        throw const AlefIdException(
+          AlefIdErrorCode.refreshFailed,
+          'ALEF ID token refresh was discarded because the session changed.',
+        );
+      }
+      await _persist(session, issuer: issuer, subject: subject);
       return session;
     } on Object catch (error) {
       throw _mapError(
@@ -213,13 +302,22 @@ final class AlefIdClient extends ChangeNotifier {
   }
 
   Future<AlefProfile> fetchProfile({bool refreshIfExpired = true}) async {
+    final generation = _sessionGeneration;
     var session = await _readSession();
+    var storedSubject = _validatedSubject;
     if (refreshIfExpired &&
         session.tokens.isExpired(DateTime.now()) &&
         session.tokens.refreshToken != null) {
       session = await refresh();
+      storedSubject = _validatedSubject;
     }
     try {
+      if (generation != _sessionGeneration) {
+        throw const AlefIdException(
+          AlefIdErrorCode.notAuthenticated,
+          'The ALEF ID session changed before the profile could be stored.',
+        );
+      }
       final metadata = await _loadMetadata();
       final response = await _http.request(
         'GET',
@@ -229,6 +327,13 @@ final class AlefIdClient extends ChangeNotifier {
           'Authorization': 'Bearer ${session.tokens.accessToken}',
         },
       );
+      if (response.statusCode >= 300 && response.statusCode < 400) {
+        throw AlefIdException(
+          AlefIdErrorCode.profileFailed,
+          'ALEF ID UserInfo request returned an HTTP redirect.',
+          statusCode: response.statusCode,
+        );
+      }
       if (response.statusCode < 200 || response.statusCode >= 300) {
         _http.throwOAuthError(
           response,
@@ -237,14 +342,30 @@ final class AlefIdClient extends ChangeNotifier {
         );
       }
       final profile = AlefProfile.fromJson(_http.decodeJsonObject(response));
-      final expectedSubject = _subjectFromValidatedIdToken(session.tokens.idToken);
-      if (expectedSubject != null && profile.subject != expectedSubject) {
+      final expectedSubject = storedSubject ?? _validatedSubject;
+      if (expectedSubject == null || expectedSubject.isEmpty) {
+        throw const AlefIdException(
+          AlefIdErrorCode.invalidResponse,
+          'ALEF ID UserInfo cannot be bound without a validated subject.',
+        );
+      }
+      if (profile.subject != expectedSubject) {
         throw const AlefIdException(
           AlefIdErrorCode.invalidResponse,
           'ALEF ID UserInfo subject does not match the validated ID token.',
         );
       }
-      await _persist(session.withProfile(profile));
+      if (generation != _sessionGeneration || _session == null) {
+        throw const AlefIdException(
+          AlefIdErrorCode.notAuthenticated,
+          'The ALEF ID session changed before the profile could be stored.',
+        );
+      }
+      await _persist(
+        session.withProfile(profile),
+        issuer: _validatedIssuer,
+        subject: expectedSubject,
+      );
       return profile;
     } on Object catch (error) {
       throw _mapError(
@@ -317,11 +438,7 @@ final class AlefIdClient extends ChangeNotifier {
           ];
           for (final credential in credentials) {
             try {
-              await _revokeToken(
-                credential.$1,
-                credential.$2,
-                currentMetadata,
-              );
+              await _revokeToken(credential.$1, credential.$2, currentMetadata);
             } on Object catch (error) {
               revocationError ??= _mapError(
                 error,
@@ -360,6 +477,7 @@ final class AlefIdClient extends ChangeNotifier {
         'The local ALEF ID session could not be read for logout.',
       );
     } finally {
+      _sessionGeneration += 1;
       try {
         await _store.delete();
       } on Object catch (error) {
@@ -369,11 +487,16 @@ final class AlefIdClient extends ChangeNotifier {
           'The local ALEF ID session could not be cleared.',
         );
       }
+      await _tryDeletePending();
       _session = null;
+      _validatedIssuer = null;
+      _validatedSubject = null;
       _setState(const AlefUnauthenticated());
       _endOperation();
     }
-    if (revocationError != null || endSessionError != null || storageError != null) {
+    if (revocationError != null ||
+        endSessionError != null ||
+        storageError != null) {
       throw AlefIdLogoutException(
         revocationError: revocationError,
         endSessionError: endSessionError,
@@ -387,50 +510,161 @@ final class AlefIdClient extends ChangeNotifier {
 
   AuthorizationServiceConfiguration _serviceConfiguration(
     AlefProviderMetadata metadata,
-  ) =>
-      AuthorizationServiceConfiguration(
-        authorizationEndpoint: metadata.authorizationEndpoint.toString(),
-        tokenEndpoint: metadata.tokenEndpoint.toString(),
-        endSessionEndpoint: metadata.endSessionEndpoint?.toString(),
-      );
+  ) => AuthorizationServiceConfiguration(
+    authorizationEndpoint: metadata.authorizationEndpoint.toString(),
+    tokenEndpoint: metadata.tokenEndpoint.toString(),
+    endSessionEndpoint: metadata.endSessionEndpoint?.toString(),
+  );
 
-  AlefSession _sessionFromResponse(
-    TokenResponse response, {
-    AlefTokens? previous,
-    bool requireIdToken = false,
-  }) {
-    final accessToken = response.accessToken;
-    final idToken = response.idToken ?? previous?.idToken;
-    if (accessToken == null ||
-        accessToken.isEmpty ||
-        (requireIdToken && idToken == null)) {
+  Future<_CompletedAuthorization> _completeAuthorization({
+    required AlefProviderMetadata metadata,
+    required String? authorizationCode,
+    required String? codeVerifier,
+    required String nonce,
+    required String? responseNonce,
+  }) async {
+    if (authorizationCode == null ||
+        authorizationCode.isEmpty ||
+        codeVerifier == null ||
+        codeVerifier.isEmpty) {
+      throw const AlefIdException(
+        AlefIdErrorCode.invalidResponse,
+        'ALEF ID authorization did not return a code and PKCE verifier.',
+      );
+    }
+    if (responseNonce != null && responseNonce != nonce) {
+      throw const AlefIdCallbackException(
+        AlefIdErrorCode.nonceMismatch,
+        'AppAuth returned a nonce that does not match the authorization request.',
+      );
+    }
+    final tokens = await _exchangeToken(
+      metadata.tokenEndpoint,
+      <String, String>{
+        'grant_type': 'authorization_code',
+        'code': authorizationCode,
+        'redirect_uri': config.redirectUri.toString(),
+        'client_id': config.clientId,
+        'code_verifier': codeVerifier,
+      },
+      AlefIdErrorCode.authorizationFailed,
+      'ALEF ID token exchange failed.',
+    );
+    if (tokens.idToken == null) {
       throw const AlefIdException(
         AlefIdErrorCode.invalidResponse,
         'ALEF ID returned an incomplete token response.',
       );
     }
-    return AlefSession(
-      tokens: AlefTokens(
-        accessToken: accessToken,
-        tokenType: response.tokenType ?? '',
-        accessTokenExpirationDateTime: response.accessTokenExpirationDateTime,
-        scopes: response.scopes ?? config.scopes,
-        refreshToken: response.refreshToken ?? previous?.refreshToken,
-        idToken: idToken,
+    if (config.scopes.contains('offline_access') &&
+        (tokens.refreshToken == null || tokens.refreshToken!.isEmpty)) {
+      throw const AlefIdException(
+        AlefIdErrorCode.invalidResponse,
+        'ALEF ID did not return a refresh token for offline_access.',
+      );
+    }
+    final validated = await _idTokens.validate(
+      tokens.idToken!,
+      jwksUri: metadata.jwksUri,
+      expectedNonce: nonce,
+    );
+    return _CompletedAuthorization(
+      issuer: validated.issuer,
+      subject: validated.subject,
+      session: AlefSession(
+        tokens: AlefTokens(
+          accessToken: tokens.accessToken,
+          tokenType: tokens.tokenType,
+          accessTokenExpirationDateTime: tokens.accessTokenExpirationDateTime,
+          scopes: tokens.scopes ?? config.scopes,
+          refreshToken: tokens.refreshToken,
+          idToken: tokens.idToken,
+        ),
       ),
     );
   }
 
-  Future<void> _persist(AlefSession session) async {
+  Future<_TokenEndpointResponse> _exchangeToken(
+    Uri tokenEndpoint,
+    Map<String, String> form,
+    AlefIdErrorCode fallbackCode,
+    String fallbackMessage,
+  ) async {
+    final response = await _http.request(
+      'POST',
+      tokenEndpoint,
+      headers: const <String, String>{'Accept': 'application/json'},
+      form: form,
+    );
+    if (response.statusCode >= 300 && response.statusCode < 400) {
+      throw AlefIdException(
+        fallbackCode,
+        'ALEF ID token request returned an HTTP redirect.',
+        statusCode: response.statusCode,
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      _http.throwOAuthError(response, fallbackCode, fallbackMessage);
+    }
+    final document = _http.decodeJsonObject(response);
+    final accessToken = document['access_token'];
+    final tokenType = document['token_type'];
+    final refreshToken = document['refresh_token'];
+    final idToken = document['id_token'];
+    final expiresIn = document['expires_in'];
+    final scope = document['scope'];
+    if (accessToken is! String ||
+        accessToken.isEmpty ||
+        (tokenType != null && tokenType is! String) ||
+        (refreshToken != null && refreshToken is! String) ||
+        (idToken != null && idToken is! String) ||
+        (scope != null && scope is! String)) {
+      throw const AlefIdException(
+        AlefIdErrorCode.invalidResponse,
+        'ALEF ID returned an incomplete token response.',
+      );
+    }
+    DateTime? expiry;
+    if (expiresIn is int) {
+      expiry = DateTime.now().toUtc().add(Duration(seconds: expiresIn));
+    } else if (expiresIn is double && expiresIn == expiresIn.roundToDouble()) {
+      expiry = DateTime.now().toUtc().add(Duration(seconds: expiresIn.toInt()));
+    }
+    final scopes = scope is String && scope.isNotEmpty
+        ? scope.split(' ').where((value) => value.isNotEmpty).toList()
+        : null;
+    return _TokenEndpointResponse(
+      accessToken: accessToken,
+      tokenType: (tokenType as String?) ?? 'Bearer',
+      refreshToken: refreshToken as String?,
+      idToken: idToken as String?,
+      accessTokenExpirationDateTime: expiry,
+      scopes: scopes,
+    );
+  }
+
+  Future<void> _persist(
+    AlefSession session, {
+    required String? issuer,
+    required String? subject,
+    bool bumpGeneration = false,
+  }) async {
     await _store.write(
       StoredAlefSession(
         session: session,
         issuer: config.issuer.toString(),
         clientId: config.clientId,
         redirectUri: config.redirectUri.toString(),
+        validatedIssuer: issuer,
+        validatedSubject: subject,
       ),
     );
+    if (bumpGeneration) {
+      _sessionGeneration += 1;
+    }
     _session = session;
+    _validatedIssuer = issuer;
+    _validatedSubject = subject;
     _setState(AlefAuthenticated(session));
   }
 
@@ -447,6 +681,8 @@ final class AlefIdClient extends ChangeNotifier {
         issuer: config.issuer.toString(),
         clientId: config.clientId,
         redirectUri: config.redirectUri.toString(),
+        validatedIssuer: _validatedIssuer,
+        validatedSubject: _validatedSubject,
       );
     }
     final stored = await _readStoredSessionOrNull();
@@ -456,7 +692,7 @@ final class AlefIdClient extends ChangeNotifier {
         'No ALEF ID session is available.',
       );
     }
-    _session = stored.session;
+    await _adoptStoredIdentity(stored);
     return stored;
   }
 
@@ -469,6 +705,32 @@ final class AlefIdClient extends ChangeNotifier {
       await _tryDeleteCorruptSession();
       rethrow;
     }
+  }
+
+  Future<void> _adoptStoredIdentity(StoredAlefSession stored) async {
+    _session = stored.session;
+    _validatedIssuer = stored.validatedIssuer;
+    _validatedSubject = stored.validatedSubject;
+    final idToken = stored.session.tokens.idToken;
+    if (idToken == null) {
+      return;
+    }
+    final metadata = await _loadMetadata();
+    final validated = await _idTokens.validate(
+      idToken,
+      jwksUri: metadata.jwksUri,
+      expectedSubject: stored.validatedSubject,
+      expectedIssuer: stored.validatedIssuer ?? config.issuer.toString(),
+      allowExpired: true,
+    );
+    _validatedIssuer = validated.issuer;
+    _validatedSubject = validated.subject;
+  }
+
+  bool _isTransientRestoreFailure(Object error) {
+    final mapped = error is AlefIdException ? error : null;
+    return mapped?.code == AlefIdErrorCode.networkFailed ||
+        mapped?.code == AlefIdErrorCode.discoveryFailed;
   }
 
   void _validateStoredSession(StoredAlefSession? stored) {
@@ -491,6 +753,14 @@ final class AlefIdClient extends ChangeNotifier {
     }
   }
 
+  Future<void> _tryDeletePending() async {
+    try {
+      await _store.deletePending();
+    } on Object {
+      // Pending cleanup must not hide the original authorization outcome.
+    }
+  }
+
   Future<void> _revokeToken(
     String token,
     AlefTokenType tokenType,
@@ -506,34 +776,18 @@ final class AlefIdClient extends ChangeNotifier {
         'token_type_hint': tokenType.wireValue,
       },
     );
+    if (response.statusCode >= 300 && response.statusCode < 400) {
+      throw AlefIdException(
+        AlefIdErrorCode.revocationFailed,
+        'ALEF ID token revocation returned an HTTP redirect.',
+        statusCode: response.statusCode,
+      );
+    }
     if (response.statusCode != 200) {
       _http.throwOAuthError(
         response,
         AlefIdErrorCode.revocationFailed,
         'ALEF ID token revocation failed.',
-      );
-    }
-  }
-
-  String? _subjectFromValidatedIdToken(String? token) {
-    if (token == null) {
-      return null;
-    }
-    try {
-      final parts = token.split('.');
-      if (parts.length != 3) {
-        throw const FormatException();
-      }
-      final payload = jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))));
-      if (payload is! Map<String, dynamic> || payload['sub'] is! String) {
-        throw const FormatException();
-      }
-      return payload['sub'] as String;
-    } on Object catch (error) {
-      throw AlefIdException(
-        AlefIdErrorCode.invalidResponse,
-        'The AppAuth-validated ID token has an invalid claims payload.',
-        cause: error,
       );
     }
   }
@@ -578,11 +832,7 @@ final class AlefIdClient extends ChangeNotifier {
           cause: error,
         );
       }
-      return AlefIdException(
-        fallbackCode,
-        fallbackMessage,
-        cause: error,
-      );
+      return AlefIdException(fallbackCode, fallbackMessage, cause: error);
     }
     return AlefIdException(fallbackCode, fallbackMessage, cause: error);
   }
@@ -622,4 +872,34 @@ final class AlefIdClient extends ChangeNotifier {
       super.dispose();
     }
   }
+}
+
+final class _TokenEndpointResponse {
+  const _TokenEndpointResponse({
+    required this.accessToken,
+    required this.tokenType,
+    required this.accessTokenExpirationDateTime,
+    required this.scopes,
+    this.refreshToken,
+    this.idToken,
+  });
+
+  final String accessToken;
+  final String tokenType;
+  final DateTime? accessTokenExpirationDateTime;
+  final List<String>? scopes;
+  final String? refreshToken;
+  final String? idToken;
+}
+
+final class _CompletedAuthorization {
+  const _CompletedAuthorization({
+    required this.session,
+    required this.issuer,
+    required this.subject,
+  });
+
+  final AlefSession session;
+  final String issuer;
+  final String subject;
 }
