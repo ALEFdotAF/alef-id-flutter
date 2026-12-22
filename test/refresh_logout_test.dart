@@ -75,6 +75,43 @@ void main() {
       },
     );
 
+    test('rejects a newly issued expired ID token', () async {
+      final store = FakeSessionStore(storedSession());
+      final client = AlefIdClient.testing(
+        config: testConfig(),
+        appAuth: FakeAppAuthGateway(),
+        store: store,
+        httpClient: discoveryClient(
+          handler: (request) async => jsonResponse(<String, Object?>{
+            'access_token': 'access-two',
+            'token_type': 'Bearer',
+            'refresh_token': 'refresh-two',
+            'id_token': signIdToken(
+              expiresAt: DateTime.now().toUtc().subtract(
+                const Duration(hours: 2),
+              ),
+              issuedAt: DateTime.now().toUtc().subtract(
+                const Duration(hours: 3),
+              ),
+            ),
+          }),
+        ),
+      );
+
+      await expectLater(
+        client.refresh(),
+        throwsA(
+          isA<AlefIdException>().having(
+            (error) => error.message,
+            'message',
+            contains('expired'),
+          ),
+        ),
+      );
+      expect(store.value?.session.tokens.accessToken, 'access-one');
+      client.dispose();
+    });
+
     test('rejects a refreshed ID token with a different subject', () async {
       final store = FakeSessionStore(storedSession());
       final client = AlefIdClient.testing(

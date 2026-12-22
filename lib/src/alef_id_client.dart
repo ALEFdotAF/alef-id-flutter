@@ -94,7 +94,9 @@ final class AlefIdClient extends ChangeNotifier {
       );
       return stored?.session;
     } on Object catch (error) {
-      await _tryDeleteCorruptSession();
+      if (!_isTransientRestoreFailure(error)) {
+        await _tryDeleteCorruptSession();
+      }
       _session = null;
       _validatedIssuer = null;
       _validatedSubject = null;
@@ -719,9 +721,16 @@ final class AlefIdClient extends ChangeNotifier {
       jwksUri: metadata.jwksUri,
       expectedSubject: stored.validatedSubject,
       expectedIssuer: stored.validatedIssuer ?? config.issuer.toString(),
+      allowExpired: true,
     );
     _validatedIssuer = validated.issuer;
     _validatedSubject = validated.subject;
+  }
+
+  bool _isTransientRestoreFailure(Object error) {
+    final mapped = error is AlefIdException ? error : null;
+    return mapped?.code == AlefIdErrorCode.networkFailed ||
+        mapped?.code == AlefIdErrorCode.discoveryFailed;
   }
 
   void _validateStoredSession(StoredAlefSession? stored) {

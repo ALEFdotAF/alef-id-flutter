@@ -25,6 +25,7 @@ All notable changes to `alef_id` are documented here. The format follows Keep a 
 
 - ID tokens are no longer accepted from an unverified claims payload.
 - The package test suite compiles and the login-button widget tests wait for asynchronous restore and logout.
+- `restore()` keeps a stored session when the ID token is expired but still correctly signed and a refresh token is present. Transient JWKS or discovery network failures no longer delete the stored session. Fresh login, resume, and refresh ID tokens are still rejected when expired.
 
 ## 0.1.0 - 2026-11-29
 

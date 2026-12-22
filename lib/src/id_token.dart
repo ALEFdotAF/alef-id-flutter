@@ -39,6 +39,7 @@ final class AlefIdTokenValidator {
     String? expectedNonce,
     String? expectedSubject,
     String? expectedIssuer,
+    bool allowExpired = false,
   }) async {
     final header = _decodeHeader(token);
     final algorithm = header['alg'];
@@ -75,6 +76,7 @@ final class AlefIdTokenValidator {
       expectedNonce: expectedNonce,
       expectedSubject: expectedSubject,
       expectedIssuer: expectedIssuer ?? issuer.toString(),
+      allowExpired: allowExpired,
     );
     return ValidatedIdToken(
       issuer: verified['iss'] as String,
@@ -157,6 +159,7 @@ final class AlefIdTokenValidator {
     required String? expectedNonce,
     required String? expectedSubject,
     required String expectedIssuer,
+    required bool allowExpired,
   }) {
     if (claims['iss'] != expectedIssuer) {
       throw const AlefIdException(
@@ -196,7 +199,13 @@ final class AlefIdTokenValidator {
 
     final now = _clock().toUtc();
     final expiry = _numericDate(claims['exp'], 'exp');
-    if (expiry == null || !expiry.add(alefIdTokenClockSkew).isAfter(now)) {
+    if (expiry == null) {
+      throw const AlefIdException(
+        AlefIdErrorCode.invalidResponse,
+        'ALEF ID ID token is missing exp.',
+      );
+    }
+    if (!allowExpired && !expiry.add(alefIdTokenClockSkew).isAfter(now)) {
       throw const AlefIdException(
         AlefIdErrorCode.invalidResponse,
         'ALEF ID ID token is expired.',
@@ -225,7 +234,9 @@ final class AlefIdTokenValidator {
         'ALEF ID ID token nbf is invalid.',
       );
     }
-    if (notBefore != null && notBefore.isAfter(now.add(alefIdTokenClockSkew))) {
+    if (!allowExpired &&
+        notBefore != null &&
+        notBefore.isAfter(now.add(alefIdTokenClockSkew))) {
       throw const AlefIdException(
         AlefIdErrorCode.invalidResponse,
         'ALEF ID ID token is not yet valid.',
